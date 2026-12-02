@@ -31,19 +31,39 @@ class Store:
         return sqlite3.connect(self.path, timeout=10)
 
     @contextmanager
-    def edit(self, module):
+    def edit(self, *modules):
+        """在一个写事务里读写一个或多个模块，提交时一并落库。
+
+        跨模块动作（如受理签发要写通告、凭据并同步路线待办）通过
+        edit("notice", "credential", "route") 保持原子；BEGIN IMMEDIATE
+        保证并发的提交按受理顺序串行裁决。
+        """
+        names = list(dict.fromkeys(modules))
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            records = self.read(db, module)
-            token = self.active.set((db, module, records))
+            records = {name: self.read(db, name) for name in names}
+            token = self.active.set((db, records))
             try:
                 yield
-                db.execute(
-                    "UPDATE modules SET records=? WHERE name=?",
-                    (json.dumps(records, ensure_ascii=False), module),
-                )
+                for name, rows in records.items():
+                    db.execute(
+                        "INSERT OR REPLACE INTO modules VALUES (?,?)",
+                        (name, json.dumps(rows, ensure_ascii=False)),
+                    )
             finally:
                 self.active.reset(token)
+
+    def reset(self):
+        """清空并重新播种全部模块，供测试与演示环境重置。"""
+        with closing(self.connect()) as db, db:
+            db.execute("DELETE FROM modules")
+            db.executemany(
+                "INSERT INTO modules VALUES (?,?)",
+                [
+                    (name, json.dumps(rows, ensure_ascii=False))
+                    for name, rows in SEED_ROWS.items()
+                ],
+            )
 
     @staticmethod
     def read(db, module):
@@ -58,8 +78,10 @@ class Store:
     def rows(self, module):
         active = self.active.get()
         if active:
-            db, current, records = active
-            return records if module == current else self.read(db, module)
+            db, records = active
+            if module in records:
+                return records[module]
+            return self.read(db, module)
         with closing(self.connect()) as db:
             return self.read(db, module)
 
